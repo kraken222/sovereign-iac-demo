@@ -1,0 +1,21 @@
+﻿name: IaC Security Scan
+on:
+  pull_request:
+    paths: ["**.tf"]
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+jobs:
+  sovereign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./github-action
+        with:
+          api-url: ${{ secrets.SOVEREIGN_API_URL }}
+          token:   ${{ secrets.SOVEREIGN_PR_TOKEN }}
+          working-directory: .
+          fail-on: HIGH

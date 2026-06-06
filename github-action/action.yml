@@ -1,0 +1,71 @@
+name: "Sovereign IaC PR Scan"
+description: >-
+  Scan Terraform changes with Checkov (via your Sovereign Observer backend) and
+  surface each finding as an inline annotation on the exact .tf line, plus a
+  PR comment with paste-ready Terraform fixes. Blocks the merge when findings
+  reach a configurable severity. No Terraform binary or cloud credentials
+  required — Checkov evaluates the .tf sources directly.
+author: "Sovereign Observer"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  api-url:
+    description: "Base URL of your Sovereign Observer backend (e.g. https://api.sovereign.example)."
+    required: true
+  token:
+    description: "Value of the backend's SOVEREIGN_PR_TOKEN. Pass from a secret."
+    required: true
+  working-directory:
+    description: "Directory containing the Terraform to scan (relative to repo root)."
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum severity that blocks the PR: CRITICAL | HIGH | MEDIUM | LOW | INFO."
+    required: false
+    default: "CRITICAL"
+  run-terraform:
+    description: "If true and no plan is supplied, run `terraform init -backend=false` + `plan` to produce one."
+    required: false
+    default: "true"
+  plan-json:
+    description: "Optional path to a pre-generated `terraform show -json` output. Skips running terraform."
+    required: false
+    default: ""
+  plan-file:
+    description: "Optional path to a binary tfplan. Converted via `terraform show -json`."
+    required: false
+    default: ""
+  github-token:
+    description: "Token used to post the PR comment. Defaults to the workflow's GITHUB_TOKEN."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  should-block:
+    description: "true when findings reached the fail-on threshold."
+    value: ${{ steps.scan.outputs.should_block }}
+  blocker-count:
+    description: "Number of findings at or above the fail-on severity."
+    value: ${{ steps.scan.outputs.blocker_count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Sovereign IaC scan
+      id: scan
+      shell: bash
+      run: python "$GITHUB_ACTION_PATH/scan.py"
+      env:
+        INPUT_API_URL: ${{ inputs.api-url }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_RUN_TERRAFORM: ${{ inputs.run-terraform }}
+        INPUT_PLAN_JSON: ${{ inputs.plan-json }}
+        INPUT_PLAN_FILE: ${{ inputs.plan-file }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        INPUT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        INPUT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
