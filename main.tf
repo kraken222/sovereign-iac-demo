@@ -13,13 +13,16 @@ resource "aws_s3_bucket" "customer_data" {
 
 # ── RDS: publicly reachable AND unencrypted → CKV_AWS_17 (Critical), CKV_AWS_16 (High)
 resource "aws_db_instance" "prod" {
+  multi_az = true
+  deletion_protection = true
+  iam_database_authentication_enabled = true
   identifier          = "acme-prod-db"
   allocated_storage   = 20
   engine              = "postgres"
   instance_class      = "db.t3.medium"
   username            = "admin"
-  publicly_accessible = true
-  storage_encrypted   = false
+  publicly_accessible = false
+  storage_encrypted = true
   skip_final_snapshot = true
 }
 
