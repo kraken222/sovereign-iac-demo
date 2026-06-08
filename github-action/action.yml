@@ -41,6 +41,15 @@ inputs:
     description: "Token used to post the PR comment. Defaults to the workflow's GITHUB_TOKEN."
     required: false
     default: ${{ github.token }}
+  autofix-label:
+    description: >-
+      Opt-in only. When the PR carries this label, the action applies the safe,
+      static, single-attribute fixes (never dynamic/count/for_each resources)
+      and opens a SEPARATE pull request for you to review and merge. Without the
+      label, nothing is applied — suggestions only. Requires `contents: write`
+      and `pull-requests: write` permissions, and a checkout of the PR head ref.
+    required: false
+    default: "iac-autofix"
 
 outputs:
   should-block:
@@ -66,6 +75,7 @@ runs:
         INPUT_PLAN_JSON: ${{ inputs.plan-json }}
         INPUT_PLAN_FILE: ${{ inputs.plan-file }}
         INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_AUTOFIX_LABEL: ${{ inputs.autofix-label }}
         INPUT_PR_NUMBER: ${{ github.event.pull_request.number }}
         INPUT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         INPUT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}

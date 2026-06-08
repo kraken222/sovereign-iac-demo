@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -244,6 +245,170 @@ def _gh_request(method: str, url: str, token: str, body: dict | None = None):
         return json.loads(raw) if raw else None
 
 
+# ── opt-in auto-fix: open a reviewable PR with the safe fixes applied ─────────
+def _addr_type_name(address):
+    """``aws_db_instance.prod`` -> ('aws_db_instance', 'prod'); strips module
+    prefixes and ``[idx]`` suffixes."""
+    if not address:
+        return None, None
+    clean = re.sub(r"\[[^\]]*\]", "", address)
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) < 2:
+        return None, None
+    return parts[-2], parts[-1]
+
+
+def apply_attribute_fix(content, resource_address, attribute, value):
+    """Set or add ``attribute = value`` inside the resource block for
+    ``resource_address``. Returns ``(new_content, changed)``.
+
+    Edits the first matching block only. If the attribute already has the
+    desired value, nothing changes. Deliberately conservative — it only touches
+    a single line, never reflows the block.
+    """
+    rtype, rname = _addr_type_name(resource_address)
+    if not rtype or not rname:
+        return content, False
+    decl_re = re.compile(r'^(\s*)resource\s+"%s"\s+"%s"\s*\{'
+                         % (re.escape(rtype), re.escape(rname)))
+    attr_re = re.compile(r'^(\s*)%s\s*=' % re.escape(attribute))
+    trailing_nl = content.endswith("\n")
+    lines = content.splitlines()
+
+    for i, line in enumerate(lines):
+        m = decl_re.match(line)
+        if not m:
+            continue
+        block_indent = m.group(1)
+        # Find the block's closing brace via brace matching.
+        depth = 0
+        started = False
+        end = len(lines) - 1
+        for j in range(i, len(lines)):
+            depth += lines[j].count("{") - lines[j].count("}")
+            if "{" in lines[j]:
+                started = True
+            if started and depth <= 0:
+                end = j
+                break
+        # Replace the attribute if present in the block body.
+        for k in range(i + 1, end):
+            am = attr_re.match(lines[k])
+            if am:
+                new_line = f"{am.group(1)}{attribute} = {value}"
+                if new_line == lines[k]:
+                    return content, False
+                lines[k] = new_line
+                out = "\n".join(lines)
+                return (out + "\n") if trailing_nl else out, True
+        # Otherwise insert it right after the declaration line.
+        lines.insert(i + 1, f"{block_indent}  {attribute} = {value}")
+        out = "\n".join(lines)
+        return (out + "\n") if trailing_nl else out, True
+    return content, False
+
+
+def _pr_labels_from_event():
+    event_path = env("GITHUB_EVENT_PATH")
+    if event_path and os.path.isfile(event_path):
+        try:
+            with open(event_path, "r", encoding="utf-8") as fh:
+                event = json.load(fh)
+            pr = event.get("pull_request") or {}
+            return [lbl.get("name") for lbl in (pr.get("labels") or []) if lbl.get("name")]
+        except (OSError, ValueError):
+            pass
+    return []
+
+
+def maybe_open_autofix_pr(findings, repo_root):
+    """If the PR carries the opt-in label, apply only the auto-fixable findings
+    and open a SEPARATE pull request for review. Nothing is ever merged
+    automatically — the developer reviews and merges the fix PR themselves."""
+    label = env("INPUT_AUTOFIX_LABEL", "iac-autofix")
+    if not label:
+        return
+    if label not in _pr_labels_from_event():
+        log(f"auto-fix label '{label}' not present — suggestions only, nothing applied.")
+        return
+
+    fixes = [f for f in findings if f.get("auto_fixable") and f.get("fix")]
+    if not fixes:
+        log("auto-fix label present, but no auto-fixable findings to apply.")
+        return
+
+    changed_files = []
+    applied = []
+    for f in fixes:
+        fx = f["fix"]
+        rel = fx.get("file")
+        if not rel:
+            continue
+        path = os.path.join(repo_root, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        new_content, changed = apply_attribute_fix(
+            content, fx.get("resource_address"), fx.get("attribute"), fx.get("value")
+        )
+        if changed:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(new_content)
+            if rel not in changed_files:
+                changed_files.append(rel)
+            applied.append(f)
+
+    if not changed_files:
+        log("auto-fix label present, but no files needed changes.")
+        return
+    _open_fix_pr(changed_files, applied)
+
+
+def _open_fix_pr(changed_files, applied):
+    repo = env("GITHUB_REPOSITORY")
+    gh_token = env("INPUT_GITHUB_TOKEN") or env("GITHUB_TOKEN")
+    head_ref = env("GITHUB_HEAD_REF")  # the PR's source branch
+    pr_number = env("INPUT_PR_NUMBER") or _pr_number_from_event()
+    if not (repo and gh_token and head_ref):
+        log("cannot open auto-fix PR (missing repo / token / head ref).")
+        return
+
+    branch = f"sovereign/autofix-{pr_number or 'pr'}"
+    subprocess.run(["git", "config", "user.email", "actions@users.noreply.github.com"], cwd=None, check=False)
+    subprocess.run(["git", "config", "user.name", "sovereign-iac-bot"], check=False)
+    subprocess.run(["git", "checkout", "-B", branch], check=False)
+    subprocess.run(["git", "add", *changed_files], check=False)
+    subprocess.run(["git", "commit", "-m", "Apply Sovereign IaC auto-fixes"], check=False)
+    push_url = f"https://x-access-token:{gh_token}@github.com/{repo}.git"
+    push = subprocess.run(["git", "push", "--force", push_url, f"HEAD:refs/heads/{branch}"],
+                          capture_output=True, text=True)
+    if push.returncode != 0:
+        log(f"auto-fix branch push failed: {(push.stderr or '')[:300]}")
+        return
+
+    api = env("GITHUB_API_URL", "https://api.github.com")
+    body = ["### 🛠️ Sovereign IaC auto-fixes",
+            "",
+            "Static, unambiguous fixes applied for your review. **Nothing is merged "
+            "automatically** — review and merge this PR to apply them.",
+            "",
+            "| File | Finding | Change |", "|---|---|---|"]
+    for f in applied:
+        fx = f["fix"]
+        body.append(f"| `{fx['file']}` | {f.get('title','')} | `{fx['attribute']} = {fx['value']}` |")
+    payload = {"title": "Sovereign IaC auto-fixes (review & merge)",
+               "head": branch, "base": head_ref, "body": "\n".join(body)}
+    try:
+        pr = _gh_request("POST", f"{api}/repos/{repo}/pulls", gh_token, payload)
+        if pr and pr.get("html_url"):
+            log(f"opened auto-fix PR for review: {pr['html_url']}")
+        else:
+            log("auto-fix PR request returned no URL (it may already exist).")
+    except Exception as e:  # noqa: BLE001 - best effort
+        log(f"could not open auto-fix PR: {e}")
+
+
 # ── main ────────────────────────────────────────────────────────────────────
 def main() -> int:
     api_url = env("INPUT_API_URL")
@@ -299,6 +464,14 @@ def main() -> int:
     markdown = gh.get("summary_markdown") or "Sovereign IaC scan completed."
     write_step_summary(markdown)
     upsert_pr_comment(markdown)
+
+    # Opt-in only: if the PR carries the auto-fix label, open a SEPARATE PR with
+    # the safe fixes applied for review. Default behaviour (no label) is
+    # suggestions only — nothing is ever applied or merged automatically.
+    try:
+        maybe_open_autofix_pr(result.get("findings") or [], repo_root)
+    except Exception as e:  # noqa: BLE001 - auto-fix is best-effort, never fails the gate
+        log(f"auto-fix step skipped due to error: {e}")
 
     # Expose machine-readable outputs for downstream steps.
     out_path = env("GITHUB_OUTPUT")

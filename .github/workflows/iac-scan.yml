@@ -1,9 +1,10 @@
-﻿name: IaC Security Scan
+name: IaC Security Scan
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths: ["**.tf"]
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
   checks: write
 jobs:
@@ -12,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.ref }}
           fetch-depth: 0
       - uses: ./github-action
         with:
@@ -19,3 +21,4 @@ jobs:
           token:   ${{ secrets.SOVEREIGN_PR_TOKEN }}
           working-directory: .
           fail-on: HIGH
+          autofix-label: iac-autofix
